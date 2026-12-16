@@ -12,6 +12,9 @@ cui_software *cui_software_create(unsigned width, unsigned height, cui_font *fon
 void cui_software_destroy(cui_software *renderer);
 bool cui_software_resize(cui_software *renderer, unsigned width, unsigned height);
 bool cui_software_render(cui_software *renderer, const cui_draw_list *list, cui_color clear);
+/* Draw logical coordinates at the given pixel density (positive, at most 16). */
+bool cui_software_render_scaled(cui_software *renderer, const cui_draw_list *list, cui_color clear,
+                                float scale);
 /* Unreleased, software-only V2 opt-in. V1 interface/layout remain unchanged.
  * Query before Core V2 composition; requery after resize. Exact out->size is
  * required; errors leave output unchanged. Output must be disjoint from renderer,

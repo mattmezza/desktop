@@ -163,23 +163,55 @@ static void color_glyph(void *user, int x, int y, int w, int h, int pitch,
     r->ink = color;
     glyph(user, x, y, w, h, pitch, data);
 }
-static bool text_draw(cui_software *r, const cui_draw_command *c) {
+static bool text_draw(cui_software *r, const cui_draw_command *c, float scale) {
     r->text_paint = c->text_paint;
     if (!cui_text_paint_valid(c->text_paint, true))
         return false;
-    if (c->text_paint.kind == CUI_TEXT_PAINT_LINEAR && c->text_color_count)
-        return false;
+    if (c->text_paint.kind == CUI_TEXT_PAINT_LINEAR) {
+        if (c->text_color_count)
+            return false;
+        r->text_paint.x0 *= scale;
+        r->text_paint.y0 *= scale;
+        r->text_paint.x1 *= scale;
+        r->text_paint.y1 *= scale;
+    }
     if (c->text_color_count)
-        return cui_font_draw_context_line_colored(
+        return cui_font_draw_context_line_colored_scaled(
             r->font, c->text_source, c->font_size, c->text_style, c->bounds.x, c->bounds.y,
-            c->color, c->text_colors, c->text_color_count, color_glyph, r);
-    return cui_font_draw_context_line(r->font, c->text, c->text_source, c->font_size, c->text_style,
-                                      c->bounds.x, c->bounds.y, glyph, r);
+            c->color, c->text_colors, c->text_color_count, scale, color_glyph, r);
+    return cui_font_draw_context_line_scaled(r->font, c->text, c->text_source, c->font_size,
+                                             c->text_style, c->bounds.x, c->bounds.y, scale, glyph, r);
 }
 
 #endif
-bool cui_software_render(cui_software *r, const cui_draw_list *list, cui_color clear) {
-    if (!r || r->v2_busy || !list || (!list->commands && list->count))
+static void scale_command(cui_draw_command *c, float scale) {
+    c->bounds.x *= scale;
+    c->bounds.y *= scale;
+    c->bounds.w *= scale;
+    c->bounds.h *= scale;
+    c->radius *= scale;
+    c->stroke *= scale;
+    c->corner_radii.top_left *= scale;
+    c->corner_radii.top_right *= scale;
+    c->corner_radii.bottom_left *= scale;
+    c->corner_radii.bottom_right *= scale;
+    c->border_edges.top *= scale;
+    c->border_edges.right *= scale;
+    c->border_edges.bottom *= scale;
+    c->border_edges.left *= scale;
+}
+
+static cui_mesh_paint scale_mesh(cui_mesh_paint p, float scale) {
+    p.origin_x *= scale;
+    p.origin_y *= scale;
+    p.scale *= scale;
+    return p;
+}
+
+bool cui_software_render_scaled(cui_software *r, const cui_draw_list *list, cui_color clear,
+                                float scale) {
+    if (!r || r->v2_busy || !list || (!list->commands && list->count) ||
+        !isfinite(scale) || scale <= 0 || scale > 16)
         return false;
 #ifdef CUI_HAS_TEXT
     if (!cui_text_tracking_supported(list, cui_font_text_capabilities() != 0))
@@ -191,12 +223,13 @@ bool cui_software_render(cui_software *r, const cui_draw_list *list, cui_color c
     if (!cui_text_paints_supported(list, true))
         return false;
     cui_draw_list prepared;
-    if (!cui_shadow_prepare(&r->shadows, list, 1, 1, 0, 0, &prepared))
+    if (!cui_shadow_prepare(&r->shadows, list, scale, scale, 0, 0, &prepared))
         return false;
     list = &prepared;
     /* Reject any invalid borrowed mesh before clearing or drawing the target. */
     for (size_t i = 0; i < list->count; i++)
-        if (list->commands[i].type == CUI_DRAW_MESH && !cui_mesh_valid(list->commands[i].mesh))
+        if (list->commands[i].type == CUI_DRAW_MESH &&
+            !cui_mesh_valid(scale_mesh(list->commands[i].mesh, scale)))
             return false;
     for (size_t i = 0; i < (size_t)r->width * r->height; i++) {
         r->pixels[i * 4] = clear.r;
@@ -209,14 +242,22 @@ bool cui_software_render(cui_software *r, const cui_draw_list *list, cui_color c
     r->clip = (cui_rect){0, 0, (float)r->width, (float)r->height};
     for (size_t i = 0; i < list->count; i++) {
         const cui_draw_command *c = &list->commands[i];
+        cui_draw_command scaled;
+        if (scale != 1 && c->type != CUI_DRAW_TEXT) {
+            scaled = *c;
+            scale_command(&scaled, scale);
+            c = &scaled;
+        }
         if (!isfinite(c->bounds.x) || !isfinite(c->bounds.y) || !isfinite(c->bounds.w) ||
             !isfinite(c->bounds.h) || !cui_shape_valid(c) || !isfinite(c->radius) ||
             !isfinite(c->stroke))
             return false;
         switch (c->type) {
-        case CUI_DRAW_MESH:
-            mesh(r, &c->mesh);
+        case CUI_DRAW_MESH: {
+            cui_mesh_paint p = scale_mesh(c->mesh, scale);
+            mesh(r, &p);
             break;
+        }
         case CUI_DRAW_INSET_SHADOW:
         case CUI_DRAW_DROP_SHADOW:
         case CUI_DRAW_IMAGE:
@@ -241,7 +282,7 @@ bool cui_software_render(cui_software *r, const cui_draw_list *list, cui_color c
         case CUI_DRAW_TEXT:
 #ifdef CUI_HAS_TEXT
             r->ink = c->color;
-            if (!r->font || !text_draw(r, c))
+            if (!r->font || !text_draw(r, c, scale))
                 return false;
 #else
             return false;
@@ -252,6 +293,9 @@ bool cui_software_render(cui_software *r, const cui_draw_list *list, cui_color c
         }
     }
     return depth == 0;
+}
+bool cui_software_render(cui_software *r, const cui_draw_list *list, cui_color clear) {
+    return cui_software_render_scaled(r, list, clear, 1);
 }
 const unsigned char *cui_software_pixels(const cui_software *r, unsigned *w, unsigned *h) {
     if (!r)
