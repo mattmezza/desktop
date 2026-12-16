@@ -69,6 +69,7 @@ void x11_pointer(X11 *, int *, int *);
 uint32_t x11_occupied(X11 *);
 bool x11_blanked(X11 *);
 bool x11_layout_event(const X11 *, const XEvent *);
+void x11_watch_layout(const X11 *);
 void x11_window_class(Display *, Window, const char *, const char *);
 void x11_blur_clear(X11 *, WallpaperBlur *);
 void x11_blur_prepare(X11 *, Viewport *, int, int, int);

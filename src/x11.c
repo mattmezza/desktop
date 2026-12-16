@@ -214,8 +214,7 @@ x11_scene(X11 *x, const Layout *layout, const Config *cfg)
         XFixesSetWindowShapeRegion(d, x->live, ShapeInput, 0, 0, region);
         XFixesDestroyRegion(d, region);
         XSelectInput(d, x->root, StructureNotifyMask | PropertyChangeMask | SubstructureNotifyMask);
-        if (x->randr)
-            XRRSelectInput(d, x->root, RRScreenChangeNotifyMask | RRCrtcChangeNotifyMask | RROutputChangeNotifyMask);
+        x11_watch_layout(x);
     } else XResizeWindow(d, x->live, (unsigned)layout->w, (unsigned)layout->h);
     if (x->canvas_pic) XRenderFreePicture(d, x->canvas_pic);
     if (x->canvas) XFreePixmap(d, x->canvas);
@@ -614,4 +613,12 @@ x11_layout_event(const X11 *x, const XEvent *ev)
 {
     if (ev->type == ConfigureNotify && ev->xconfigure.window == x->root) return true;
     return x->randr && (ev->type == x->randr_event + RRScreenChangeNotify || ev->type == x->randr_event + RRNotify);
+}
+
+void
+x11_watch_layout(const X11 *x)
+{
+    if (x->randr)
+        XRRSelectInput(x->d, x->root, RRScreenChangeNotifyMask | RRCrtcChangeNotifyMask |
+                                     RROutputChangeNotifyMask | RRResourceChangeNotifyMask);
 }

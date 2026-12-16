@@ -46,12 +46,14 @@ typedef struct {
     Config cfg, edit_cfg;
     X11 x;
     Layout layout;
-    Window window;
+    Output output;
+    Window window, resource_root;
     GC gc;
     Atom wm_delete, clipboard, utf8, paste, targets, instance;
     XIM im;
     XIC ic;
-    int w, h;
+    float w, h, desired_w, desired_h, dpi_scale, scale;
+    int pixel_w, pixel_h, requested_w, requested_h;
     XImage *pixels;
     Cursor cursor[CUI_CURSOR_HELP + 1];
     cui_cursor shown_cursor;
@@ -235,6 +237,20 @@ resource(XrmDatabase db, const char *key)
     return db && XrmGetResource(db, key, key, &class_name, &value) ? value.addr : NULL;
 }
 
+static float
+session_scale(XrmDatabase db)
+{
+    XrmValue value;
+    char *type;
+    if (db && XrmGetResource(db, "Xft.dpi", "Xft.Dpi", &type, &value) && !strcmp(type, "String")) {
+        char *end;
+        double dpi = strtod(value.addr, &end);
+        if (end != value.addr && !*end && isfinite(dpi) && dpi > 0)
+            return (float)fmax(.5, fmin(16, dpi / 96));
+    }
+    return 1;
+}
+
 static cui_color
 color(const Editor *e, const char *name, cui_color fallback)
 {
@@ -260,11 +276,12 @@ read_theme(Editor *e, bool fonts)
     unsigned long n, more;
     XrmInitialize();
     XrmDatabase db = NULL;
-    if (XGetWindowProperty(e->x.d, e->x.root, XA_RESOURCE_MANAGER, 0, 262144, False,
+    if (XGetWindowProperty(e->x.d, e->resource_root, XA_RESOURCE_MANAGER, 0, 262144, False,
                            XA_STRING, &type, &format, &n, &more, &data) == Success &&
         type == XA_STRING && format == 8 && !more && data)
         db = XrmGetStringDatabase((char *)data);
     if (data) XFree(data);
+    e->dpi_scale = session_scale(db);
     Config *c = &e->cfg;
     cui_theme t = cui_theme_dark();
     t.background = theme_color(e, db, "desktop.background", "mwm.normbg", c->ui_background, rgb(0x0d0e0f));
@@ -900,13 +917,19 @@ effects(Editor *e)
 static bool
 resize_pixels(Editor *e)
 {
-    if (e->pixels && e->pixels->width == e->w && e->pixels->height == e->h) return true;
+    int w = e->pixel_w, h = e->pixel_h;
+    if (e->pixels && e->pixels->width == w && e->pixels->height == h) return true;
+    XImage *pixels = XCreateImage(e->x.d, e->x.visual, (unsigned)e->x.depth, ZPixmap, 0, NULL,
+                                  (unsigned)w, (unsigned)h, 32, 0);
+    if (!pixels) return false;
+    pixels->data = malloc((size_t)pixels->bytes_per_line * h);
+    if (!pixels->data || !cui_software_resize(e->software, (unsigned)w, (unsigned)h)) {
+        XDestroyImage(pixels);
+        return false;
+    }
     if (e->pixels) XDestroyImage(e->pixels);
-    e->pixels = XCreateImage(e->x.d, e->x.visual, (unsigned)e->x.depth, ZPixmap, 0, NULL,
-                             (unsigned)e->w, (unsigned)e->h, 32, 0);
-    if (!e->pixels) return false;
-    e->pixels->data = malloc((size_t)e->pixels->bytes_per_line * e->h);
-    return e->pixels->data && cui_software_resize(e->software, (unsigned)e->w, (unsigned)e->h);
+    e->pixels = pixels;
+    return true;
 }
 
 static unsigned long
@@ -920,7 +943,7 @@ component(unsigned char c, unsigned long mask)
 static void
 present(Editor *e, cui_draw_list list)
 {
-    if (!resize_pixels(e) || !cui_software_render(e->software, &list, e->theme.background)) {
+    if (!resize_pixels(e) || !cui_software_render_scaled(e->software, &list, e->theme.background, e->scale)) {
         if (getenv("DESKTOP_DEBUG_UI")) fprintf(stderr, "Could not render the frame.\n");
         return;
     }
@@ -928,9 +951,9 @@ present(Editor *e, cui_draw_list list)
     XImage *pixels = e->pixels;
     bool bgra = pixels->bits_per_pixel == 32 && pixels->byte_order == LSBFirst &&
                 pixels->red_mask == 0xff0000 && pixels->green_mask == 0xff00 && pixels->blue_mask == 0xff;
-    for (int y = 0; y < e->h; ++y) {
+    for (int y = 0; y < e->pixel_h; ++y) {
         unsigned char *line = (unsigned char *)pixels->data + (size_t)y * pixels->bytes_per_line;
-        for (int x = 0; x < e->w; ++x, rgba += 4) {
+        for (int x = 0; x < e->pixel_w; ++x, rgba += 4) {
             if (bgra) {
                 line[x * 4] = rgba[2];
                 line[x * 4 + 1] = rgba[1];
@@ -940,7 +963,7 @@ present(Editor *e, cui_draw_list list)
                          component(rgba[1], pixels->green_mask) | component(rgba[2], pixels->blue_mask));
         }
     }
-    XPutImage(e->x.d, e->window, e->gc, pixels, 0, 0, 0, 0, (unsigned)e->w, (unsigned)e->h);
+    XPutImage(e->x.d, e->window, e->gc, pixels, 0, 0, 0, 0, (unsigned)e->pixel_w, (unsigned)e->pixel_h);
     cui_cursor cursor = cui_pointer_cursor(e->ui);
     if (cursor != e->shown_cursor && cursor <= CUI_CURSOR_HELP) {
         static const unsigned glyphs[] = {XC_left_ptr, XC_hand2, XC_xterm, XC_sb_h_double_arrow,
@@ -957,14 +980,16 @@ static void
 frame(Editor *e, uint64_t now)
 {
     e->dirty = false;
-    if (!cui_begin_frame(e->ui, (float)e->w, (float)e->h, (float)(now - e->last_frame) / 1000)) return;
+    e->w = e->pixel_w / e->scale;
+    e->h = e->pixel_h / e->scale;
+    if (!cui_begin_frame(e->ui, e->w, e->h, (float)(now - e->last_frame) / 1000)) return;
     e->last_frame = now;
     float t = e->cfg.animation_ms && e->entered ? fminf(1, (float)(now - e->entered) / e->cfg.animation_ms) : 1;
     float ease = 1 - (1 - t) * (1 - t) * (1 - t);
     if (t < 1) e->dirty = true;
-    cui_begin_box(e->ui, 0, (cui_box){.width = (float)e->w, .height = (float)e->h});
+    cui_begin_box(e->ui, 0, (cui_box){.width = e->w, .height = e->h});
     cui_begin_absolute_box(e->ui, 0, (cui_box){.opacity = .60f + .4f * ease, .custom_opacity = t < 1},
-                           (cui_rect){0, 3 * (1 - ease), (float)e->w, (float)e->h});
+                           (cui_rect){0, 3 * (1 - ease), e->w, e->h});
     if (e->screen == BROWSE) browse(e);
     else if (e->screen == PREFERENCES) preferences(e);
     else effects(e);
@@ -1098,12 +1123,80 @@ key_event(Editor *e, XKeyEvent *xkey, bool down)
     e->dirty = true;
 }
 
+static Output
+window_output(const Layout *layout, int x, int y, int w, int h)
+{
+    Output chosen = layout->items[0];
+    int largest = 0;
+    for (size_t i = 0; i < layout->count; ++i) {
+        Output o = layout->items[i];
+        int iw = (int)fmax(0, fmin(x + w, o.x + o.w) - fmax(x, o.x));
+        int ih = (int)fmax(0, fmin(y + h, o.y + o.h) - fmax(y, o.y));
+        if (iw * ih > largest) {
+            largest = iw * ih;
+            chosen = o;
+        }
+    }
+    return chosen;
+}
+
+static int
+pixel_size(float logical, float scale, int limit)
+{
+    return (int)fminf(limit, fmaxf(1, roundf(logical * scale)));
+}
+
+static XSizeHints
+fit_window(Editor *e, Output o)
+{
+    int width = (int)fmin(16384, fmax(1, o.w - 32));
+    int height = (int)fmin(16384, fmax(1, o.h - 70));
+    e->output = o;
+    e->scale = fminf(e->dpi_scale, fminf(width / 560.0f, height / 460.0f));
+    e->requested_w = pixel_size(e->desired_w, e->scale, width);
+    e->requested_h = pixel_size(e->desired_h, e->scale, height);
+    return (XSizeHints){.flags = PMinSize | PMaxSize,
+        .min_width = pixel_size(560, e->scale, e->requested_w),
+        .min_height = pixel_size(480, e->scale, e->requested_h),
+        .max_width = pixel_size(1800, e->scale, width),
+        .max_height = pixel_size(1200, e->scale, height)};
+}
+
+static void
+update_window_size(Editor *e, bool session_changed)
+{
+    int x, y;
+    Window child;
+    Display *d = e->x.d;
+    if (!XTranslateCoordinates(d, e->window, e->x.root, 0, 0, &x, &y, &child)) return;
+    Output o = window_output(&e->layout, x, y, e->pixel_w, e->pixel_h);
+    Output previous = e->output;
+    if (!session_changed && o.x == previous.x && o.y == previous.y &&
+        o.w == previous.w && o.h == previous.h) return;
+    float scale = e->scale;
+    XSizeHints hints = fit_window(e, o);
+    XSetWMNormalHints(d, e->window, &hints);
+    if (scale != e->scale) cui_queue_event(e->ui, (cui_event){.type = CUI_EVENT_CANCEL});
+    int w = e->requested_w, h = e->requested_h;
+    if (!session_changed && w == e->pixel_w && h == e->pixel_h) return;
+    int left = (int)fmax(o.x, fmin(x, o.x + o.w - w));
+    int top = (int)fmax(o.y, fmin(y, o.y + o.h - h));
+    if (left != x || top != y)
+        XMoveResizeWindow(d, e->window, left, top, (unsigned)w, (unsigned)h);
+    else if (w != e->pixel_w || h != e->pixel_h)
+        XResizeWindow(d, e->window, (unsigned)w, (unsigned)h);
+}
+
 static void
 window_event(Editor *e, XEvent *ev)
 {
     if (XFilterEvent(ev, e->window)) return;
     if (x11_layout_event(&e->x, ev)) {
-        x11_layout(&e->x, &e->layout);
+        Layout layout;
+        if (x11_layout(&e->x, &layout)) {
+            e->layout = layout;
+            update_window_size(e, true);
+        }
         e->dirty = true;
         return;
     }
@@ -1112,14 +1205,24 @@ window_event(Editor *e, XEvent *ev)
     case Expose: e->dirty = true; return;
     case ConfigureNotify:
         if (ev->xconfigure.window == e->window) {
-            e->w = ev->xconfigure.width;
-            e->h = ev->xconfigure.height;
+            int w = ev->xconfigure.width, h = ev->xconfigure.height;
+            if (w != e->pixel_w) {
+                if (w != e->requested_w) e->desired_w = w / e->scale;
+                e->pixel_w = e->requested_w = w;
+            }
+            if (h != e->pixel_h) {
+                if (h != e->requested_h) e->desired_h = h / e->scale;
+                e->pixel_h = e->requested_h = h;
+            }
+            update_window_size(e, false);
             e->dirty = true;
         }
         return;
     case PropertyNotify:
-        if (ev->xproperty.window == e->x.root && ev->xproperty.atom == XA_RESOURCE_MANAGER) {
+        if (ev->xproperty.window == e->resource_root && ev->xproperty.atom == XA_RESOURCE_MANAGER) {
+            float dpi = e->dpi_scale;
             read_theme(e, false);
+            if (dpi != e->dpi_scale) update_window_size(e, true);
             e->dirty = true;
         }
         return;
@@ -1133,15 +1236,17 @@ window_event(Editor *e, XEvent *ev)
         if (e->ic) XUnsetICFocus(e->ic);
         input_event.type = CUI_EVENT_CANCEL;
         break;
-    case EnterNotify: input_event.type = CUI_EVENT_POINTER_ENTER; break;
-    case LeaveNotify: input_event.type = CUI_EVENT_POINTER_LEAVE; break;
+    case EnterNotify: case LeaveNotify:
+        input_event = (cui_event){.type = ev->type == EnterNotify ? CUI_EVENT_POINTER_ENTER : CUI_EVENT_POINTER_LEAVE,
+                                  .x = ev->xcrossing.x, .y = ev->xcrossing.y};
+        break;
     case MotionNotify:
         input_event = (cui_event){.type = CUI_EVENT_POINTER_MOVE, .x = ev->xmotion.x, .y = ev->xmotion.y};
         break;
     case ButtonPress: case ButtonRelease: {
         unsigned b = ev->xbutton.button;
         if (b == Button4 || b == Button5) {
-            if (ev->type == ButtonPress && e->screen == BROWSE && ev->xbutton.y >= 220) {
+            if (ev->type == ButtonPress && e->screen == BROWSE && ev->xbutton.y / e->scale >= 220) {
                 if (b == Button4 && e->page) --e->page;
                 if (b == Button5 && e->page + 1 < e->pages) ++e->page;
                 e->dirty = true;
@@ -1155,6 +1260,8 @@ window_event(Editor *e, XEvent *ev)
     }
     default: return;
     }
+    input_event.x /= e->scale;
+    input_event.y /= e->scale;
     cui_queue_event(e->ui, input_event);
     e->dirty = true;
 }
@@ -1163,7 +1270,7 @@ static bool
 setup_editor(Editor *e)
 {
     if (!e->font) return false;
-    e->ui = cui_create((cui_config){.width = (float)e->w, .height = (float)e->h,
+    e->ui = cui_create((cui_config){.width = e->pixel_w / e->scale, .height = e->pixel_h / e->scale,
         .measure = cui_font_measure, .measure_styled = cui_font_measure_styled,
         .measure_user = e->font, .font_metrics = cui_font_get_metrics});
     e->software = cui_software_create(1, 1, e->font);
@@ -1179,15 +1286,14 @@ open_window(Editor *e)
     Display *d = e->x.d;
     int mx, my;
     x11_pointer(&e->x, &mx, &my);
-    Output output = e->layout.items[0];
-    for (size_t i = 0; i < e->layout.count; ++i) {
-        Output o = e->layout.items[i];
-        if (mx >= o.x && mx < o.x + o.w && my >= o.y && my < o.y + o.h) output = o;
-    }
-    e->w = (int)fmin(e->cfg.width, fmax(300, output.w - 32));
-    e->h = (int)fmin(e->cfg.height, fmax(360, output.h - 70));
-    e->window = XCreateSimpleWindow(d, e->x.root, output.x + (output.w - e->w) / 2,
-        output.y + (output.h - e->h) / 2, (unsigned)e->w, (unsigned)e->h, 0, 0,
+    Output output = window_output(&e->layout, mx, my, 1, 1);
+    e->desired_w = (float)e->cfg.width;
+    e->desired_h = (float)e->cfg.height;
+    XSizeHints hints = fit_window(e, output);
+    e->pixel_w = e->requested_w;
+    e->pixel_h = e->requested_h;
+    e->window = XCreateSimpleWindow(d, e->x.root, output.x + (output.w - e->pixel_w) / 2,
+        output.y + (output.h - e->pixel_h) / 2, (unsigned)e->pixel_w, (unsigned)e->pixel_h, 0, 0,
         (unsigned long)(e->theme.background.r << 16 | e->theme.background.g << 8 | e->theme.background.b));
     e->gc = XCreateGC(d, e->window, 0, NULL);
     x11_window_class(d, e->window, "desktop", "Desktop");
@@ -1196,14 +1302,10 @@ open_window(Editor *e)
     XChangeProperty(d, e->window, e->x.type, XA_ATOM, 32, PropModeReplace, (unsigned char *)&dialog, 1);
     e->wm_delete = XInternAtom(d, "WM_DELETE_WINDOW", False);
     XSetWMProtocols(d, e->window, &e->wm_delete, 1);
-    XSizeHints hints = {.flags = PMinSize | PMaxSize,
-        .min_width = e->w < 560 ? e->w : 560, .min_height = e->h < 480 ? e->h : 480,
-        .max_width = 1800, .max_height = 1200};
     XSetWMNormalHints(d, e->window, &hints);
     XSelectInput(d, e->window, ExposureMask | StructureNotifyMask | PointerMotionMask |
                  ButtonPressMask | ButtonReleaseMask | KeyPressMask | KeyReleaseMask | FocusChangeMask |
                  EnterWindowMask | LeaveWindowMask);
-    XSelectInput(d, e->x.root, StructureNotifyMask | PropertyChangeMask);
     e->clipboard = XInternAtom(d, "CLIPBOARD", False);
     e->utf8 = XInternAtom(d, "UTF8_STRING", False);
     e->targets = XInternAtom(d, "TARGETS", False);
@@ -1245,6 +1347,10 @@ ui_run(const Paths *paths)
         rc = 0;
         goto done;
     }
+    e->resource_root = RootWindow(e->x.d, 0);
+    XSelectInput(e->x.d, e->x.root, StructureNotifyMask | PropertyChangeMask);
+    if (e->resource_root != e->x.root) XSelectInput(e->x.d, e->resource_root, PropertyChangeMask);
+    x11_watch_layout(&e->x);
     if (!x11_layout(&e->x, &e->layout)) goto done;
     read_theme(e, true);
     open_window(e);

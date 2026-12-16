@@ -88,6 +88,8 @@ command=desktop
 
 The settings window uses `WM_CLASS` of `desktop` / `Desktop` and the EWMH dialog type, so [mwm](https://github.com/mattmezza/mwm) floats and centers it. An empty-desktop menu in your window manager can bind **Desktop…** to `desktop`.
 
+Desktop scales the window, text, and controls using the session’s `Xft.dpi` X resource, with 96 DPI as the default. Changes apply while the window is open. The window fits the current display, and `[ui]` sizes are measured at 96 DPI.
+
 ## Configure and script
 
 Copy [config.ini](config.ini) to `${XDG_CONFIG_HOME:-$HOME/.config}/desktop/config.ini` or print its complete defaults with `desktop config defaults`. Settings writes keep comments and follow a stowed symlink. The applied selection and pause state live under `${XDG_STATE_HOME:-$HOME/.local/state}/desktop`.
