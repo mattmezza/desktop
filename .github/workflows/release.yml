@@ -38,6 +38,7 @@ jobs:
           sudo apt-get install -y xvfb xauth xdotool x11-utils x11-xserver-utils ffmpeg
           PATH="$PWD/dist/test-bin:$PATH" \
             xvfb-run -a -s '-noreset -screen 0 1440x900x24' python3 tests/x11.py "dist/desktop-linux-$ARCH"
+          xvfb-run -a -s '-noreset -screen 0 7680x4320x24' python3 tests/x11.py "dist/desktop-linux-$ARCH" --dpi
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v7
         with:
           name: desktop-linux-${{ matrix.arch }}

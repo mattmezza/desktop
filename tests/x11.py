@@ -78,6 +78,82 @@ class X:
         self.sync(self.d, 0)
         return w
 
+def dpi_checks():
+    def dpi(value):
+        run("xrdb", "-nocpp", "-load", input=f"Xft.dpi: {value}\ndesktop.panel: #1d3651\n")
+
+    def size(wid):
+        info = dict(line.split("=", 1) for line in
+                    run("xdotool", "getwindowgeometry", "--shell", wid).stdout.splitlines())
+        return int(info["WIDTH"]), int(info["HEIGHT"])
+
+    def open_editor():
+        nonlocal editor
+        editor = sp.Popen([BIN], env=env)
+        return until(lambda: run("xdotool", "search", "--onlyvisible", "--class", "^Desktop$",
+                                 check=False).stdout.strip())
+
+    with tempfile.TemporaryDirectory(prefix="desktop-dpi-") as name:
+        tmp = Path(name)
+        (tmp / "run").mkdir(mode=0o700)
+        env = dict(os.environ, XDG_CONFIG_HOME=str(tmp / "config"),
+                   XDG_STATE_HOME=str(tmp / "state"), XDG_RUNTIME_DIR=str(tmp / "run"))
+        x = X()
+        editor = wm = None
+        try:
+            if os.environ.get("TEST_WM"):
+                wm = sp.Popen([os.environ["TEST_WM"]], env=env, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+                until(lambda: "(WINDOW)" in run("xprop", "-root", "_NET_SUPPORTING_WM_CHECK").stdout)
+            run("xrandr", "--setmonitor", "4K", "3840/530x2160/300+0+0", "screen")
+            run("xdotool", "mousemove", "1920", "1080")
+            dpi(144)
+            wid = open_editor()
+            assert size(wid) == (1350, 975)
+            dpi(192)
+            until(lambda: size(wid) == (1800, 1300))
+            editor.terminate()
+            editor.wait(5)
+
+            run("xrandr", "--delmonitor", "4K")
+            dpi(384)
+            wid = open_editor()
+            assert size(wid) == (3600, 2600)
+            assert "minimum size: 2240 by 1920" in run("xprop", "-id", wid, "WM_NORMAL_HINTS").stdout
+            assert "maximum size: 7200 by 4250" in run("xprop", "-id", wid, "WM_NORMAL_HINTS").stdout
+            # A click at 4× coordinates must open Settings and paint its folder field.
+            run("xdotool", "windowfocus", wid)
+            until(lambda: x.read(140, 380, int(wid)) == 0x1d3651)
+            run("xdotool", "mousemove", "--window", wid, "3240", "136", "click", "1")
+            until(lambda: x.read(2150, 452, int(wid)) == 0x1d3651)
+            run("xdotool", "key", "Escape")
+            dpi("invalid")
+            until(lambda: size(wid) == (900, 650))
+            run("xrdb", "-remove")
+            assert size(wid) == (900, 650)
+            editor.terminate()
+            editor.wait(5)
+
+            run("xrandr", "--setmonitor", "Compact", "1200/320x800/210+0+0", "screen")
+            run("xdotool", "mousemove", "600", "400")
+            dpi(384)
+            wid = open_editor()
+            assert size(wid) == (1168, 730)
+            dpi(96)
+            until(lambda: size(wid) == (900, 650))
+        finally:
+            if editor and editor.poll() is None:
+                editor.terminate()
+                editor.wait(5)
+            if wm:
+                wm.terminate()
+                wm.wait(5)
+            x.close(x.d)
+    print("X11 DPI checks passed at 4K and 8K, with live DPI changes and compact display fitting.")
+
+if sys.argv[2:] == ["--dpi"]:
+    dpi_checks()
+    sys.exit()
+
 with tempfile.TemporaryDirectory(prefix="desktop-check-") as name:
     tmp = Path(name)
     config = tmp / "config/desktop"

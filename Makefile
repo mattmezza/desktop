@@ -54,6 +54,7 @@ $(BUILD)/assets/embedded.o: assets/embedded.S assets/icons.alpha $(wildcard asse
 
 check: all
 	xvfb-run -a -s '-noreset -screen 0 1440x900x24' python3 tests/x11.py "$(BUILD)/desktop"
+	xvfb-run -a -s '-noreset -screen 0 7680x4320x24' python3 tests/x11.py "$(BUILD)/desktop" --dpi
 
 install: all
 	install -d "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(DATADIR)" "$(DESTDIR)$(PREFIX)/share/applications" "$(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps"
